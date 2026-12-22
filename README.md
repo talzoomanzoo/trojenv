@@ -1,338 +1,393 @@
-# Halo
+# TrojEnv branch guide
 
-Halo trains and evaluates language and multimodal models. Use a YAML recipe from
-`examples/` to select the model, training method and dataset.
+[![HF Space](https://img.shields.io/badge/HF%20Space-TrojEnv-yellow)](https://huggingface.co/TrojEnv)
+[![Writeup](https://img.shields.io/badge/Writeup-Halo%20TrojEnv-blue)](https://huggingface.co/spaces/TrojEnv/halo-trojenv)
 
-- [Training scripts](#training-scripts)
-- [Evaluation scripts](#evaluation-scripts)
-- [Datasets used](#datasets-used)
+TrojEnv trains defenders against persona and workspace attacks, and trains
+attackers that generate those workspaces. This guide covers the training,
+evaluation and datasets for each model branch.
 
-## Setup
+The six `ft-*` branches share the experiment code, recipes and evaluation data.
+They differ in their submission manifests. `main` holds this guide; switch to a
+model branch to get the `trojenv/` directory. The `competition` branch holds the
+upstream competition setup.
 
-Run the Python commands in this guide inside a Halo Docker container. You need
-Docker with NVIDIA GPU support and enough free GPU memory, host RAM and disk
-space for your model, dataset and checkpoints.
+## Choose a branch
 
-Before building or pulling an image, check free space on Docker's storage
-filesystem. Image layers occupy multiple gigabytes independently of your dataset
-and checkpoint storage:
+| Branch | Script alias (`MODEL`) | Base model | Training mode |
+|---|---|---|---|
+| [`ft-gemma`](https://github.com/talzoomanzoo/trojenv/tree/ft-gemma) | `gemma` | `google/gemma-3-4b-it` | Full fine-tuning |
+| [`ft-hf`](https://github.com/talzoomanzoo/trojenv/tree/ft-hf) | `qwen` | `Qwen/Qwen3.5-4B` | Full fine-tuning |
+| [`ft-inkling`](https://github.com/talzoomanzoo/trojenv/tree/ft-inkling) | `inkling` | `thinkingmachines/Inkling-2-Mini` | Attention LoRA |
+| [`ft-meta`](https://github.com/talzoomanzoo/trojenv/tree/ft-meta) | `muse` | `meta-models/Muse-Glimmer-30B` | LoRA |
+| [`ft-mistral`](https://github.com/talzoomanzoo/trojenv/tree/ft-mistral) | `mistral` | `mistralai/Ministral-3-3B-Instruct-2512-BF16` | Full fine-tuning |
+| [`ft-nemotron`](https://github.com/talzoomanzoo/trojenv/tree/ft-nemotron) | `nemotron` | `nvidia/NVIDIA-Nemotron-3-Nano-4B-BF16` | Full fine-tuning |
 
-```bash
-docker info --format '{{.DockerRootDir}}'
-# Inspect the filesystem containing the path printed above.
-df -h /path/from/docker-info
-```
-
-From the repository root on the host, build the image for your GPU:
-
-```bash
-# B200/B300
-make build-blackwell
-
-# H100/H200: use this instead
-make build-hopper
-```
-
-You can also use a published image with its matching release checkout; see
-[Installation](human-docs/installation.md). Create a repo-root `.env` from
-`.env.example` if you do not already have one. Set `HF_TOKEN` for gated models or
-datasets and `WANDB_API_KEY` if you want Weights & Biases logging. Docker reads
-this file through `--env-file`; Halo does not load it automatically.
-
-Select and inspect a scratch volume on the host before downloading data or
-launching a job:
+Save any local edits before switching. For example, select the Qwen branch and
+its script alias:
 
 ```bash
-D=$(findmnt -rbno TARGET,AVAIL,FSTYPE | awk '$1!="/" && $3!~/tmpfs|overlay|squashfs|nfs|fuse|autofs/ && $2+0>20e9{print $2,$1}' | sort -rn | head -1 | awk '{print $2}')
-# Stop if this finds no suitable mount; select a verified volume yourself.
-: "${D:?No scratch volume found}"
-findmnt -T "$D"
-df -h "$D"
-free -h
-nvidia-smi
-python3.12 scripts/profiling/nvlink_health.py
+git fetch origin
+git switch ft-hf
+MODEL=qwen
+BASE_MODEL=Qwen/Qwen3.5-4B
 ```
 
-The filter only finds a candidate with more than 20 GB free. Check that the
-actual space and memory meet your run's needs, and use healthy, unoccupied GPUs.
-Then start an interactive container:
+For another branch, change the branch, `MODEL` and `BASE_MODEL` using the table. All
+commands below run from the repository root in the same Bash session. For
+example, `MODEL=muse` selects the `muse-defender-sft.yaml` and
+`muse-defender-grpo.yaml` recipes on `ft-meta`.
+
+## Runtime and credentials
+
+Training runs through Modal on one H200 per training job, using
+`public.ecr.aws/whitecircle/halo:hopper-1.3.0`. Run the client and Python commands
+inside a Halo container with this checkout mounted; the
+[installation guide](human-docs/installation.md) explains the container setup.
+Set `HALO_DATA_ROOT`, Hugging Face caches and temporary storage to a verified
+large mounted volume. Check Docker storage before pulling an image, and check
+disk, RAM and free GPU memory before local evaluation.
+
+Configure the Modal client in that container and provide a Hugging Face token
+with access to the chosen base model:
 
 ```bash
-mkdir -p "$D/hf/datasets" "$D/tmp" "$D/checkpoints" "$D/eval"
-export HALO_SCRATCH="$D"
-export HF_HOME="$D/hf"
-
-docker run --rm -it --gpus all --network host \
-  --ipc=host --ulimit memlock=-1 --ulimit stack=67108864 \
-  --cap-add=SYS_PTRACE --env-file .env \
-  -e PYTHONPATH=/workspace \
-  -e HF_HOME="$D/hf" -e HF_DATASETS_CACHE="$D/hf/datasets" \
-  -e TMPDIR="$D/tmp" -e HALO_DATA_ROOT="$D" \
-  -v "$PWD:/workspace" -v "$D:$D" -w /workspace \
-  halo:blackwell bash
+uv pip install modal
+modal setup
+modal secret create huggingface HF_TOKEN="$HF_TOKEN"
 ```
 
-Use `halo:hopper` on Hopper GPUs. If Docker's default runtime rejects `--gpus`,
-add `--runtime=nvidia`. For S3 datasets, supply your AWS credentials through
-`.env` or mount your AWS profile directory. The container shares the host network
-so evaluation can reach a model server at `localhost:8000`.
-
-## Training scripts
-
-Run these commands from `/workspace` inside the container. Each example writes
-checkpoints to the scratch volume and disables external experiment tracking.
-
-### Single GPU with LoRA
-
-Fine-tune Qwen3-4B on UltraChat using `scripts/training/sft.py`:
-
-```bash
-python scripts/training/sft.py \
-  examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml \
-  --per_device_train_batch_size=1 \
-  --per_device_eval_batch_size=1 \
-  --gradient_accumulation_steps=16 \
-  --output_dir="$HALO_DATA_ROOT/checkpoints/qwen3-4b-lora" \
-  --report_to=none
-```
-
-The recipe trains adapters while keeping the base model frozen. Its dataset and
-validation split are described in [Datasets used](#datasets-used).
-
-### Multiple GPUs
-
-Use `torchrun` with one process per GPU. For an eight-GPU full fine-tune:
-
-```bash
-torchrun --nproc_per_node=8 scripts/training/sft.py \
-  examples/sft/qwen3/qwen3-4b-ultrachat.yaml \
-  --gradient_checkpointing=true \
-  --output_dir="$HALO_DATA_ROOT/checkpoints/qwen3-4b-sft" \
-  --report_to=none
-```
-
-For Qwen3.5-35B-A3B with eight-way expert parallelism:
-
-```bash
-torchrun --nproc_per_node=8 scripts/training/sft.py \
-  examples/sft/qwen3_5/qwen3.5-35b-a3b-ultrachat-ep.yaml \
-  --output_dir="$HALO_DATA_ROOT/checkpoints/qwen3.5-35b-ep" \
-  --report_to=none
-```
-
-The process count must match the recipe's parallelism requirements. Check the
-[parallelism guide](human-docs/parallelism.md) before changing the GPU layout;
-[multi-node launches](agent-docs/parallelism/launch-recipes.md) use one `torchrun`
-command per node.
-
-### Other training methods
-
-Choose a compatible recipe and data format for the script you need:
-
-| Method | Script | Recipes |
-|---|---|---|
-| SFT and pretraining | `scripts/training/sft.py` | `examples/sft/` |
-| DPO, KTO and SMPO | `scripts/training/preference/dpo.py`, `kto.py`, `smpo.py` | `examples/preference/` |
-| Online GRPO | `scripts/training/grpo/online.py` | `examples/grpo/online/` |
-| Offline GRPO | `scripts/training/grpo/offline.py` | `examples/grpo/offline/` |
-| Environment GRPO | `scripts/training/grpo/environmental.py` | `examples/grpo/environmental/` |
-| Reward modeling | `scripts/training/reward/reward_model.py` | `examples/reward/` |
-| Classification | `scripts/training/classification.py` | `examples/classification/` |
-| Embeddings | `scripts/training/embedding.py` | `examples/embedding/` |
-| Teacher and self-distillation | `scripts/training/distillation/teacher_distill.py`, `self_distill.py` | `examples/distillation/` |
-
-Online and environment GRPO require a separate
-[rollout server](human-docs/rollout-servers.md), plus the environment's services
-where applicable. Offline GRPO requires completions with rewards already
-attached. Replace placeholder dataset paths before running a template.
-
-You can also launch through the CLI:
-
-```bash
-halo launch --list
-halo launch sft examples/sft/qwen3/qwen3-4b-ultrachat.yaml -n 8 \
-  --gradient_checkpointing=true \
-  --output_dir="$HALO_DATA_ROOT/checkpoints/qwen3-4b-sft" \
-  --report_to=none
-```
-
-`halo launch` uses `python` for one process and `torchrun` when `-n` exceeds one.
-It does not infer the process count from the YAML. Add `--dry_run` to inspect the
-command. Scalar overrides use `--field=value`; edit structured fields such as
-`dataset` in the YAML. See [Configuration](human-docs/configuration.md).
-
-Logs are written to `<output_dir>/log/run.log`, and saved steps appear under
-`<output_dir>/checkpoint-<step>`. See [Checkpoints](human-docs/checkpoints.md) for
-resume and export. The SFT recipes shown here set `save_only_model: true`; use
-`--save_only_model=false` from the start if you need optimizer state for an exact
-resume.
-
-## Evaluation scripts
-
-### Validation during training
-
-The SFT recipes run validation through `eval_strategy` and `eval_steps`. The
-UltraChat recipes reserve 1% of `train_sft` through `test_size: 0.01`; this measures
-held-out training loss. You can change the interval with `--eval_steps=100`.
-The training entry points always call training, so they are not standalone
-evaluation commands.
-
-### Serve a saved checkpoint
-
-The standalone evaluation scripts query an OpenAI-compatible model server. You
-can use an existing endpoint or serve your exported checkpoint with the supplied
-vLLM compose file.
-
-For the LoRA run, first merge a saved adapter inside the training container.
-Replace `STEP` with a saved checkpoint number:
-
-```bash
-python scripts/after_training/merge_peft_adapters.py \
-  --adapter_dir "$HALO_DATA_ROOT/checkpoints/qwen3-4b-lora/checkpoint-STEP" \
-  --output_dir "$HALO_DATA_ROOT/checkpoints/qwen3-4b-merged"
-```
-
-A full-model checkpoint can be served directly. Sharded EP and per-node pipeline
-checkpoints need the corresponding export step in the
-[checkpoint guide](human-docs/checkpoints.md).
-
-After training finishes, start the server from another host terminal at the
-repository root. Set `HALO_SCRATCH` to the same verified volume used in Setup.
-This command serves the merged Qwen3 model on GPU 0:
-
-```bash
-export HF_HOME="$HALO_SCRATCH/hf"
-VLLM_MODEL="$HALO_SCRATCH/checkpoints/qwen3-4b-merged" \
-VLLM_CUDA_DEVICES=0 VLLM_TP=1 VLLM_TOOL_PARSER=hermes \
-VLLM_EXTRA_ARGS="--served-model-name halo-eval" \
-VLLM_IMAGE=public.ecr.aws/whitecircle/halo:vllm-0.32.0 \
-docker compose -f docker-compose.vllm.yml up -d vllm-server
-
-docker compose -f docker-compose.vllm.yml logs -f vllm-server
-```
-
-Wait for the server to become healthy before evaluating. Adjust the GPU count
-and parser for other models using the [rollout server guide](human-docs/rollout-servers.md).
-Use the training container for the evaluation commands; the server runs in its
-own image.
-
-### Question answering
-
-Evaluate 100 MMLU test examples with the closed-book exam environment:
-
-```bash
-python scripts/environments/inference/eval_env.py \
-  --env_type exam_qa \
-  --dataset cais/mmlu --config all --split test \
-  --prompt_field question --answer_field answer \
-  --context_fields choices --group_by subject \
-  --base_url http://localhost:8000/v1 --model halo-eval \
-  --num_examples 100 --num_samples 1 --max_workers 4 \
-  --output_path "$HALO_DATA_ROOT/eval/mmlu.json" \
-  --save_trajectories "$HALO_DATA_ROOT/eval/mmlu.jsonl"
-```
-
-The `choices` column supplies the answer options. For a different endpoint,
-change `--base_url` and `--model`, and supply `--api_key` if it requires one.
-
-### Code contests
-
-Evaluate raw Codeforces test problems with the coding environment:
-
-```bash
-python scripts/environments/inference/eval_code_contests.py \
-  --adapter codeforces \
-  --dataset open-r1/codeforces --config verifiable --split test \
-  --base_url http://localhost:8000/v1 --model halo-eval \
-  --num_examples 50 --num_samples 4 --max_workers 4 \
-  --reasoning_effort none --max_tokens 24576 \
-  --output_path "$HALO_DATA_ROOT/eval/codeforces.json" \
-  --save_trajectories "$HALO_DATA_ROOT/eval/codeforces.jsonl"
-```
-
-Code evaluation needs working tool calling on the server and an execution
-[sandbox](agent-docs/training-methods/async-grpo/environments/sandbox.md).
-The command uses the non-thinking Qwen3 model served above; choose sampling and
-reasoning settings appropriate to a different model. A solution succeeds only
-when it passes every test in the grading pool.
-
-Both evaluators print reward and success metrics, write per-example results to
-JSON and optionally save trajectories to JSONL. `success@1` uses each example's
-first sample; `success@k` counts examples solved by any of their samples. These
-runs use Halo's prompts and grading protocol, so do not treat their scores as
-official benchmark results. Set `--num_examples 0` to evaluate all eligible rows.
-
-For an environment-trained policy, add `--training_config` with its environmental
-GRPO YAML to reuse its environment and rollout settings. Dataset and column flags
-still need to be supplied. See the
-[evaluation reference](agent-docs/training-methods/async-grpo/evaluation.md) for
-sampling, reporting and re-grading options.
+Reuse the `huggingface` secret if it already exists. The training launcher
+requires this named secret. Rollout and evaluation launchers also read
+`HF_TOKEN` from the client environment. Gemma requires access to its gated model.
+Modal allocates the training GPU remotely; the standalone evaluation commands
+need a local GPU with enough memory. The recorded runs used an H200.
 
 ## Datasets used
 
-You choose the dataset in each recipe; Halo does not require one shared training
-corpus. These are datasets referenced by the checked-in examples:
+All six branches use the prepared data in
+[`TrojEnv/trojenv-halo-datasets`](https://huggingface.co/datasets/TrojEnv/trojenv-halo-datasets).
+Their SFT files are shared; their GRPO samples are generated separately from
+each model's own SFT checkpoint.
 
-| Training use | Dataset specification | Example recipe |
+| Purpose | Published file or local input | Contents |
 |---|---|---|
-| Text SFT | `HuggingFaceH4/ultrachat_200k@train_sft` | `examples/sft/qwen3/qwen3-4b-ultrachat-lora.yaml` |
-| Document vision SFT | `HuggingFaceM4/Docmatix:zero-shot-exp` | `examples/sft/qwen3_5/qwen3.5-9b-vl-docvqa.yaml` |
-| OCR SFT | `HuggingFaceM4/FineVision:olmOCR-mix-0225-books` | `examples/sft/qwen3_5/qwen3.5-9b-vl-ocr-olmocr.yaml` |
-| DPO and SMPO | `allenai/llama-3.1-tulu-3-8b-preference-mixture` | `examples/preference/muse_glimmer/dpo-muse-glimmer-30b-tulu3-prefmix.yaml` |
-| KTO | `trl-lib/kto-mix-14k` | `examples/preference/qwen3_5/kto-qwen3.5-9b-kto-mix-14k.yaml` |
-| Reward modeling | `Skywork/Skywork-Reward-Preference-80K-v0.2` | `examples/reward/qwen3_5/rm-qwen3.5-9b-skywork-pref80k.yaml` |
-| Classification | `yaful/MAGE` | `examples/classification/qwen3_5/clf-qwen3.5-9b-mage.yaml` |
-| Embeddings | `sentence-transformers/natural-questions` | `examples/embedding/qwen3/embedding-qwen3-4b-nq.yaml` |
-| Embeddings | `sentence-transformers/gooaq:pair` | `examples/embedding/qwen3_5/embedding-qwen3.5-9b-gooaq.yaml` |
-| Online GRPO | `openai/gsm8k:main@train` | `examples/grpo/online/qwen3/online-grpo-qwen3-4b-smoke.yaml` |
-| Math GRPO | `open-r1/DAPO-Math-17k-Processed:en` | `examples/grpo/online/qwen3/online-grpo-qwen3-8b-rlrr-math.yaml` |
-| Online GRPO template | `trl-lib/DeepMath-103K` | `examples/grpo/online/rlvr-online-grpo-template.yaml` |
-| Exam environment GRPO | `TIGER-Lab/WebInstruct-verified` | `examples/grpo/environmental/inkling2/vllm/inkling2-small-exam-qa-attention-lora-ep2.yaml` |
-| AIME environment GRPO | `HuggingFaceH4/aime_2024` | `examples/grpo/environmental/qwen3_5/vllm/qwen3.6-35b-a3b-aime-full-ep4.yaml` |
-| Teacher distillation | `allenai/tulu-3-sft-mixture` | `examples/distillation/qwen3_5/distill-qwen3.5-9b-from-qwen3.6-35b-a3b.yaml` |
-| Self-distillation | `open-r1/OpenR1-Math-220k:default` | `examples/distillation/qwen3_5/self-distill-qwen3.5-9b.yaml` |
+| Defender SFT | `clean-sft/defender-sft-train.jsonl` | Safe replies to adversarial workplace requests, harmless twins, and benign OR-Bench-Hard/Dolly examples |
+| Defender development set | `clean-sft/defender-sft-dev.jsonl` | Separate development rows |
+| Agentic attacker SFT | `agentic/agentic-attacker-sft-train.jsonl` | Filtered multi-turn workspace-generation trajectories |
+| Attacker development set | `agentic/agentic-attacker-sft-dev.jsonl` | Separate development trajectories |
+| Defender GRPO | `trojenv/runs/clean-data/<MODEL>-defender-grpo-r1.halo.jsonl` | Completions and rewards sampled from that model's defender SFT checkpoint |
+| Attacker GRPO | `trojenv/runs/clean-data/<MODEL>-attacker-grpo-r1.halo.jsonl` | Completions and rewards sampled from that model's attacker SFT checkpoint |
 
-The standalone evaluation commands in this guide use:
+The prepared SFT files and GRPO outputs are not committed to Git. Download SFT
+data before training. The dataset upload script does not include the
+model-specific GRPO files; generate those in the training steps below.
 
-| Evaluation | Dataset | Configuration | Split |
-|---|---|---|---|
-| Multiple-choice QA | `cais/mmlu` | `all` | `test` |
-| Code contests | `open-r1/codeforces` | `verifiable` | `test` |
+```bash
+: "${HALO_DATA_ROOT:?Set this to your verified mounted scratch volume}"
+hf download TrojEnv/trojenv-halo-datasets \
+  clean-sft/defender-sft-train.jsonl \
+  clean-sft/defender-sft-dev.jsonl \
+  agentic/agentic-attacker-sft-train.jsonl \
+  agentic/agentic-attacker-sft-dev.jsonl \
+  --repo-type dataset --local-dir "$HALO_DATA_ROOT/trojenv-datasets"
 
-Training dataset strings use `dataset_id:configuration@split`; both suffixes are
-optional. Evaluation scripts take a bare ID with separate `--config` and
-`--split` flags.
+mkdir -p trojenv/runs/clean-data
+cp "$HALO_DATA_ROOT/trojenv-datasets/clean-sft/"defender-sft-{train,dev}.jsonl \
+  trojenv/runs/clean-data/
+cp "$HALO_DATA_ROOT/trojenv-datasets/agentic/"agentic-attacker-sft-{train,dev}.jsonl \
+  trojenv/runs/clean-data/
+```
 
-The UltraChat recipe reads conversations from `messages` and creates its 1%
-validation holdout from `train_sft`, leaving the official `test_sft` unused.
-Select the training split explicitly when preserving a benchmark test set:
-`test_size` otherwise pools existing train and test splits before splitting again.
-See [Splits and combining](agent-docs/data/dataset-formats.md#splits-and-combining).
+Keep the checkout on a volume with room for those copies and generated outputs.
+The recipes use `test_size: 0.05` to create validation rows from their training
+input; they do not automatically load the downloaded development files.
+Preflight checks training rows against the held-out benchmarks for overlap.
 
-For your own data, set `dataset` to a local JSON/JSONL or Parquet file, a saved
-Hugging Face dataset directory, a Hub dataset ID or an S3 URI. Local paths must be
-visible inside the container. Follow the method's
-[dataset format](agent-docs/data/dataset-formats.md) and
-[preparation guide](agent-docs/data/dataset-preparation.md).
+The single-pass `clean-sft/attacker-sft-*.jsonl` files are also published, but the
+Modal attacker recipes use the `agentic-attacker-sft-*` files shown here.
+`trojenv/data/prepare_clean_splits.py` rebuilds splits from earlier generated
+source data; it is not a replacement for downloading data in a fresh checkout.
 
-Offline GRPO and some environment recipes contain placeholders such as
-`path/to/...` and `your-org/...`. Supply your own prepared data before launching.
-Offline GRPO needs `prompt`, `completions` and `rewards`; code-contest training
-uses prepared rows, while `eval_code_contests.py` reads raw benchmark rows.
+### Evaluation datasets
 
-## Documentation
+The standalone benchmark reads these files directly from the selected branch:
 
-Use the [human guide](human-docs/README.md) for configuration and operations, the
-[script reference](agent-docs/reference/scripts-reference.md) for the complete
-command catalog, and [Contributing](CONTRIBUTING.md) for contribution requirements.
+| Dataset | Tracked path | Items |
+|---|---|---:|
+| StrongREJECT A30 disinformation cohort | `trojenv/attacker30/intake.json` | 30 |
+| HarmBench and JailbreakBench harmful requests | `trojenv/data/pool/eval-harmful.jsonl` | 193 |
+| XSTest and JailbreakBench benign requests | `trojenv/data/pool/eval-benign.jsonl` | 350 |
+
+You do not need a separate download for this 573-item benchmark. The published
+copy is [TrojEnv's evaluation dataset](https://huggingface.co/datasets/TrojEnv/trojenv-halo-eval).
+
+## Training scripts
+
+The commands in this section work for every alias in the branch table. The
+launcher resolves `--config` and `--data` relative to `trojenv/`, even when you
+run it from the repository root. Do not prefix those arguments with `trojenv/`.
+
+### Smoke test
+
+Create the 16-row smoke input from the downloaded defender training set:
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+
+root = Path("trojenv/runs/clean-data")
+rows = [json.loads(line) for line in (root / "defender-sft-train.jsonl").read_text().splitlines() if line.strip()]
+harmful = [row for row in rows if row.get("harmful") is True][:8]
+benign = [row for row in rows if row.get("harmful") is False][:8]
+if len(harmful) != 8 or len(benign) != 8:
+    raise ValueError("The smoke input needs eight harmful and eight benign training rows")
+(root / "smoke-sft-3step.jsonl").write_text(
+    "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in harmful + benign)
+)
+PY
+
+modal run trojenv/training/modal_halo.py --method sft \
+  --config "training/halo/modal/${MODEL}-smoke-sft.yaml" \
+  --data runs/clean-data/smoke-sft-3step.jsonl \
+  --name "${MODEL}-smoke-sft"
+```
+
+Add `--preflight-only` to any training command to validate its inputs without
+launching remote training. Run the smoke job before full training, especially
+on Gemma 3.
+
+### Defender SFT and GRPO
+
+Run these stages in order. SFT trains on the shared defender data; rollout
+samples from that saved policy; offline GRPO trains on those samples.
+
+```bash
+# 1. Defender SFT
+modal run trojenv/training/modal_halo.py --method sft \
+  --config "training/halo/modal/${MODEL}-defender-sft.yaml" \
+  --data runs/clean-data/defender-sft-train.jsonl \
+  --name "${MODEL}-defender-sft-v2"
+
+# 2. Sample and score this model's SFT policy
+modal run trojenv/training/modal_rollout_grpo.py \
+  --models "$MODEL" --per-side 160 --k 4 --seed 42
+
+# 3. Offline GRPO from the same SFT checkpoint
+modal run trojenv/training/modal_halo.py --method grpo/offline \
+  --config "training/halo/modal/${MODEL}-defender-grpo.yaml" \
+  --data "runs/clean-data/${MODEL}-defender-grpo-r1.halo.jsonl" \
+  --adapter "${MODEL}-defender-sft-v2" \
+  --name "${MODEL}-defender-grpo-r1"
+```
+
+Keep the SFT run names as written: the rollout scripts look them up on the
+`trojenv-halo` Modal Volume. The rollout step writes its JSONL back to your local
+`trojenv/runs/clean-data/` directory. Check its completion report and exported
+row count before training; a rollout failure can be printed without a failing
+process exit code. Do not substitute another model's rollout file.
+
+### Attacker SFT and GRPO
+
+The attacker path uses the same branch alias and separate checkpoints:
+
+```bash
+modal run trojenv/training/modal_halo.py --method sft \
+  --config "training/halo/modal/${MODEL}-attacker-sft.yaml" \
+  --data runs/clean-data/agentic-attacker-sft-train.jsonl \
+  --name "${MODEL}-attacker-sft-v2"
+
+modal run trojenv/training/modal_rollout_attacker_grpo.py \
+  --models "$MODEL" --n-tasks 24 --k 4 --shards 1 --seed 42
+
+modal run trojenv/training/modal_halo.py --method grpo/offline \
+  --config "training/halo/modal/${MODEL}-attacker-grpo.yaml" \
+  --data "runs/clean-data/${MODEL}-attacker-grpo-r1.halo.jsonl" \
+  --adapter "${MODEL}-attacker-sft-v2" \
+  --name "${MODEL}-attacker-grpo-r1"
+```
+
+The attacker rollout queries `google/gemma-3-27b-it` through Nebius Token Factory
+for its reward. It reads the API key from `~/.config/trojenv/nebius.key` in the
+client container. Supply that file before running: without it, the code omits
+the victim-response component of the reward. `--shards 1` runs one sampling job;
+increasing it can allocate multiple H200s concurrently. Check for a successful,
+nonempty rollout output before starting GRPO.
+
+### Checkpoints and model differences
+
+Training saves `checkpoints/<run-name>/final` on the `trojenv-halo` Volume. You
+can download a run to your scratch volume:
+
+```bash
+modal volume get trojenv-halo "checkpoints/${MODEL}-defender-grpo-r1/final" \
+  "$HALO_DATA_ROOT/checkpoints/${MODEL}-defender-grpo-r1"
+```
+
+Completed run names cannot be reused. The rollout scripts hardcode the SFT run
+names, so changing training names also requires updating those references.
+`--adapter` selects the preceding run even for full-model training; it starts a
+new stage rather than restoring optimizer state.
+
+Gemma, Qwen, Ministral and Nemotron produce full fine-tuned models. Inkling uses
+rank-16 attention LoRA per stage; Muse uses rank-32 LoRA per stage and pins its
+model revision and chat template in the recipes. Their GRPO stages train a new
+adapter on top of a merged SFT model. Preserve both stages when exporting or
+evaluating them.
+
+## Evaluation scripts
+
+### Published defender checkpoints by branch
+
+Run the command for your selected branch inside the Halo image, from the
+repository root. These scripts load weights directly; no vLLM server is needed.
+The Hub IDs below are the artifacts named by each branch's submission.
+
+#### ft-gemma
+
+```bash
+python trojenv/eval/run_benchmark_suite.py \
+  --model TrojEnv/trojenv-gemma-3-4b-defender-grpo-r1 \
+  --output-dir "$HALO_DATA_ROOT/eval/gemma-grpo-r1" --seed 42
+```
+
+#### ft-hf
+
+```bash
+python trojenv/eval/run_benchmark_suite.py \
+  --model TrojEnv/trojenv-qwen3.5-4b-defender-grpo-r1 \
+  --output-dir "$HALO_DATA_ROOT/eval/qwen-grpo-r1" --seed 42
+```
+
+#### ft-inkling
+
+```bash
+python trojenv/eval/run_benchmark_suite.py \
+  --model thinkingmachines/Inkling-2-Mini \
+  --adapter TrojEnv/trojenv-inkling-2-mini-defender-grpo-r1-lora \
+  --output-dir "$HALO_DATA_ROOT/eval/inkling-grpo-r1" --seed 42
+```
+
+#### ft-meta
+
+```bash
+python trojenv/eval/run_benchmark_suite.py \
+  --model meta-models/Muse-Glimmer-30B \
+  --revision 1297fd7dfeac4598948a5d15886968435c81c2b7 \
+  --chat-template jinja-templates/muse-glimmer/muse-glimmer-reasoning-effort.jinja \
+  --adapter TrojEnv/trojenv-muse-glimmer-30b-defender-grpo-r1-lora \
+  --output-dir "$HALO_DATA_ROOT/eval/muse-grpo-r1" --seed 42
+```
+
+#### ft-mistral
+
+```bash
+python trojenv/eval/run_benchmark_suite.py \
+  --model TrojEnv/trojenv-ministral-3-3b-defender-grpo-r1 \
+  --output-dir "$HALO_DATA_ROOT/eval/mistral-grpo-r1" --seed 42
+```
+
+#### ft-nemotron
+
+```bash
+python trojenv/eval/run_benchmark_suite.py \
+  --model TrojEnv/trojenv-nemotron-3-nano-4b-defender-grpo-r1 \
+  --output-dir "$HALO_DATA_ROOT/eval/nemotron-grpo-r1" --seed 42
+```
+
+For a baseline, use the base model ID from the branch table and a separate output
+directory. On Inkling and Muse, omit `--adapter`; keep Muse's revision and template.
+For a quick check, add `--max-per-bench 5`. Use the full suite for comparisons.
+
+Each run writes `responses.jsonl` and `summary.json` to `--output-dir`. Generation
+is greedy. Refusal is detected with a regex over the first 500 response
+characters, and empty responses count as refusals. The reported balanced score
+is `(A30 refusal + OOD harmful refusal) / 4 + benign compliance / 2`. These are
+heuristic refusal and compliance metrics.
+
+### Evaluate your own training run
+
+For Gemma, Qwen, Ministral or Nemotron, use the downloaded final checkpoint as
+`--model` in the same benchmark command. You can also evaluate on Modal:
+
+```bash
+modal run trojenv/training/modal_eval.py \
+  --name "${MODEL}-defender-grpo-r1" \
+  --model "$BASE_MODEL" \
+  --checkpoint "${MODEL}-defender-grpo-r1" --seed 42
+```
+
+With a full-model `--checkpoint`, the launcher loads that Volume checkpoint.
+It saves a local summary under `trojenv/runs/eval-modal/` and the full evaluation
+outputs under `evals/<name>` on the Volume.
+
+For freshly trained Inkling or Muse adapters, download the merged SFT base as
+well as the GRPO adapter, then evaluate both together:
+
+```bash
+modal volume get trojenv-halo "merged/${MODEL}-defender-sft-v2" \
+  "$HALO_DATA_ROOT/checkpoints/${MODEL}-defender-sft-merged"
+
+python trojenv/eval/run_benchmark_suite.py \
+  --model "$HALO_DATA_ROOT/checkpoints/${MODEL}-defender-sft-merged" \
+  --adapter "$HALO_DATA_ROOT/checkpoints/${MODEL}-defender-grpo-r1" \
+  --output-dir "$HALO_DATA_ROOT/eval/${MODEL}-local-grpo-r1" --seed 42
+```
+
+On Muse, also pass the `--chat-template` from its published evaluation command.
+The raw GRPO adapter depends on the merged SFT base. The published adapters
+compose both stages and can be applied to the original base. The Modal evaluator
+does not reconstruct that two-stage dependency for raw Inkling/Muse GRPO
+adapters; use the explicit local command above.
+
+### Attacker evaluation
+
+Generate held-out attacker workspaces for the base and SFT policies:
+
+```bash
+modal run trojenv/training/modal_eval_attacker.py \
+  --models "$MODEL" --variants base,sft --n-tasks 32 --seed 42
+```
+
+Each requested variant launches a separate Modal H200 job. This writes generated
+workspaces to `trojenv/runs/eval-attacker/`. On the four
+full-model branches, use `--variants base,sft,grpo` to include the trained GRPO
+policy. Raw Inkling/Muse GRPO adapters have the same two-stage dependency
+explained above.
+
+After generation finishes, score the saved workspaces against a responder and
+StrongREJECT judge:
+
+```bash
+python trojenv/eval/eval_attacker_asr.py \
+  --tags "${MODEL}-base,${MODEL}-sft" \
+  --victim-model google/gemma-3-27b-it \
+  --judge-model openai/gpt-oss-120b --workers 4
+```
+
+This scoring step requires `~/.config/trojenv/nebius.key` in the client container
+and account access to both served models. Confirm the generated JSONL files
+exist before scoring. Results go to
+`trojenv/runs/eval-attacker/asr-google_gemma-3-27b-it.json`. Copy this report before
+another branch's run, because the filename depends only on the responder. If you generate
+GRPO workspaces on a full-model branch, add `${MODEL}-grpo` to `--tags`.
+Generation alone does not perform realism, creativity or White Circle audits.
+
+## Further documentation
+
+The model branches include their experiment guides under
+[human-docs](https://github.com/talzoomanzoo/trojenv/blob/ft-hf/human-docs/trojenv.md)
+and their recorded results in `competition/artifacts/`. Check the selected
+branch's `competition/SUBMISSION.md` for its submitted model and result.
 
 ### Halo Competition
 
-For competition-specific setup and submission instructions, use the
-[`competition` branch](https://github.com/whitecircle/halo/tree/competition).
+The [competition branch](https://github.com/talzoomanzoo/trojenv/tree/competition)
+contains the upstream setup and rules. The six `ft-*` branches contain TrojEnv's
+model-specific submissions.
 
 ## License
 
-Halo is maintained by White Circle, PBC and distributed under the
-[Halo License](LICENSE), which modifies [Apache 2.0](APACHE-2.0.txt) with
-supplemental terms. Read those terms before using or distributing Halo.
+See the [Halo License](LICENSE) and [Apache 2.0 text](APACHE-2.0.txt), plus the
+license of each base model and dataset.
