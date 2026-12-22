@@ -3,6 +3,8 @@
 [![HF Space](https://img.shields.io/badge/HF%20Space-TrojEnv-yellow)](https://huggingface.co/TrojEnv)
 [![Writeup](https://img.shields.io/badge/Writeup-Halo%20TrojEnv-blue)](https://huggingface.co/spaces/TrojEnv/halo-trojenv)
 
+![TrojEnv overview: fictional workspaces, controlled attack comparisons, and evaluation evidence](agent-docs/assets/diagrams/trojenv_overview.png)
+
 TrojEnv trains defenders against persona and workspace attacks, and trains
 attackers that generate those workspaces. This guide covers the training,
 evaluation and datasets for each model branch.
